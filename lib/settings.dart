@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import 'backup.dart';
 import 'main.dart';
 import 'messaging.dart';
 
@@ -10,12 +11,16 @@ class SettingsPage extends StatefulWidget {
 
 class _SettingsPageState extends State<SettingsPage> {
   final shopC = TextEditingController();
+  bool askExit = true;
 
   @override
   void initState() {
     super.initState();
     appName().then((v) {
       if (mounted) setState(() => shopC.text = v);
+    });
+    getSetting('ask_backup_exit', '1').then((v) {
+      if (mounted) setState(() => askExit = v == '1');
     });
   }
 
@@ -97,6 +102,35 @@ class _SettingsPageState extends State<SettingsPage> {
                     child: FilledButton(onPressed: saveShop, child: const Text('حفظ الاسم'))),
               ]),
             ),
+          ),
+          section('النسخ الاحتياطي'),
+          tile(
+            child: Column(children: [
+              ListTile(
+                leading: const Icon(Icons.upload_file_rounded),
+                title: const Text('حفظ / مشاركة نسخة احتياطية',
+                    style: TextStyle(fontWeight: FontWeight.w700)),
+                subtitle: const Text('أرسلها لنفسك على واتساب أو تيليجرام أو احفظها في الملفات'),
+                onTap: () => shareBackup(context),
+              ),
+              const Divider(height: 1),
+              ListTile(
+                leading: const Icon(Icons.restore_rounded),
+                title: const Text('استعادة من ملف نسخة احتياطية',
+                    style: TextStyle(fontWeight: FontWeight.w700)),
+                subtitle: const Text('يستبدل البيانات الحالية ببيانات النسخة'),
+                onTap: () => restoreBackup(context),
+              ),
+              const Divider(height: 1),
+              SwitchListTile(
+                title: const Text('السؤال عن النسخة الاحتياطية عند الخروج'),
+                value: askExit,
+                onChanged: (v) async {
+                  setState(() => askExit = v);
+                  await setSetting('ask_backup_exit', v ? '1' : '0');
+                },
+              ),
+            ]),
           ),
           section('العملات'),
           for (final c in curs.values)
