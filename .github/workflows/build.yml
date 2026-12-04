@@ -123,7 +123,7 @@ jobs:
       - name: Build APK
         run: |
           flutter pub get
-          if ! flutter build apk --release; then
+          if ! flutter build apk --release --build-number=${{ github.run_number }}; then
             echo "::warning::Native helper failed, rebuilding without it"
             KT=$(find android/app/src/main -name MainActivity.kt | head -n 1)
             cp /tmp/bak/MainActivity.kt "$KT"
@@ -131,8 +131,29 @@ jobs:
             for f in build.gradle build.gradle.kts; do
               if [ -f "/tmp/bak/$f" ]; then cp "/tmp/bak/$f" "android/app/$f"; fi
             done
-            flutter build apk --release
+            flutter build apk --release --build-number=${{ github.run_number }}
           fi
+
+      - name: Sign APK with the stable key
+        env:
+          KS_B64: ${{ secrets.KEYSTORE_BASE64 }}
+          KS_PASS: ${{ secrets.KEYSTORE_PASSWORD }}
+        run: |
+          set -e
+          APK=build/app/outputs/flutter-apk/app-release.apk
+          if [ -z "$KS_B64" ] || [ -z "$KS_PASS" ]; then
+            echo "::error::KEYSTORE_BASE64 / KEYSTORE_PASSWORD secrets are missing"
+            exit 1
+          fi
+          echo "$KS_B64" | base64 -d > /tmp/release.jks
+          SDK="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
+          BT=$(ls -d "$SDK"/build-tools/* | sort -V | tail -n 1)
+          "$BT/zipalign" -f -p 4 "$APK" /tmp/aligned.apk
+          "$BT/apksigner" sign --ks /tmp/release.jks --ks-key-alias accountant \
+            --ks-pass env:KS_PASS --key-pass env:KS_PASS \
+            --out /tmp/signed.apk /tmp/aligned.apk
+          "$BT/apksigner" verify --print-certs /tmp/signed.apk | head -n 3
+          mv /tmp/signed.apk "$APK"
 
       - uses: actions/upload-artifact@v4
         with:
