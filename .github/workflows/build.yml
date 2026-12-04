@@ -25,6 +25,26 @@ jobs:
           flutter create --platforms=android --project-name smart_accountant .
           git checkout -- lib pubspec.yaml
 
+      - name: Force newer compileSdk for plugins
+        run: |
+          mkdir -p ~/.gradle/init.d
+          cat > ~/.gradle/init.d/compile-sdk.gradle <<'EOF'
+          allprojects { p ->
+              p.afterEvaluate {
+                  if (p.plugins.hasPlugin('com.android.library')) {
+                      try {
+                          p.android.compileSdk = 36
+                      } catch (Throwable e) {
+                          try {
+                              p.android.compileSdkVersion(36)
+                          } catch (Throwable e2) {
+                          }
+                      }
+                  }
+              }
+          }
+          EOF
+
       - name: Add native WhatsApp helper
         run: |
           set -e
