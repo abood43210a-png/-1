@@ -262,7 +262,7 @@ class App extends StatelessWidget {
           theme: buildTheme(Brightness.light),
           darkTheme: buildTheme(Brightness.dark),
           builder: (c, w) => Directionality(textDirection: TextDirection.rtl, child: w!),
-          home: const Home(),
+                    home: const ExitGuard(child: Home()),
         ),
       );
 }
