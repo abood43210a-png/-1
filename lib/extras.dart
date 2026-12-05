@@ -11,6 +11,8 @@ Future<void> ensureTables() async {
       'CREATE TABLE IF NOT EXISTS invoices(id INTEGER PRIMARY KEY AUTOINCREMENT, doc_id INTEGER, pay_doc_id INTEGER, account_id INTEGER, kind TEXT, currency_id INTEGER, total REAL, paid REAL, discount REAL, note TEXT, date TEXT)');
   await db.execute(
       'CREATE TABLE IF NOT EXISTS invoice_items(id INTEGER PRIMARY KEY AUTOINCREMENT, invoice_id INTEGER, name TEXT, qty REAL, price REAL)');
+  await db.execute(
+      'CREATE TABLE IF NOT EXISTS income(id INTEGER PRIMARY KEY AUTOINCREMENT, date TEXT, amount REAL, currency_id INTEGER, note TEXT)');
   _ready = true;
 }
 
