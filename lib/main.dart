@@ -6,6 +6,7 @@ import 'extras.dart';
 import 'messaging.dart';
 import 'settings.dart';
 import 'backup.dart';
+import 'income.dart';
 import 'statement_pdf.dart';
 
 late Database db;
@@ -400,6 +401,8 @@ class _HomeState extends State<Home> {
           SizedBox(
               height: 104,
               child: ListView(scrollDirection: Axis.horizontal, children: [
+                action(Icons.trending_up_rounded, 'دخل المحل', const IncomePage(),
+                    const Color(0xFF16A34A)),
                 action(Icons.receipt_long_rounded, 'سند جديد', const VoucherPage(), blue),
                 action(Icons.description_rounded, 'فاتورة جديدة', const InvoicePage(),
                     const Color(0xFF0E9F8E)),
