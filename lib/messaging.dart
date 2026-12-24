@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:share_plus/share_plus.dart';
@@ -99,7 +100,7 @@ String balMsg(Map<int, double>? m) => balAll(m);
 String fill(String tpl, Map<String, String> vars) {
   var s = tpl;
   vars.forEach((k, v) => s = s.replaceAll('{$k}', v));
-  s = s.replaceAll(RegExp(r'\{[a-z_]+\}'), '');
+  s = s.replaceAll(RegExp(r'\{[a-z]+\}'), '');
   return s.split('\n').where((l) => l.trim().isNotEmpty).join('\n');
 }
 
@@ -121,18 +122,55 @@ Set<String> channelsOf(Map<String, Object?> a) => '${a['msg_app'] ?? ''}'
     .where((e) => e == 'sms' || e == 'wa')
     .toSet();
 
+// ---------- الإنترنت والإشعارات المنتظرة ----------
+
+Future<bool> hasNet() async {
+  for (final h in ['google.com', 'cloudflare.com']) {
+    try {
+      final r = await InternetAddress.lookup(h).timeout(const Duration(seconds: 3));
+      if (r.isNotEmpty && r.first.rawAddress.isNotEmpty) return true;
+    } catch (_) {}
+  }
+  return false;
+}
+
+final outboxTick = ValueNotifier<int>(0);
+
+Future<void> _ensureOutbox() => db.execute(
+    'CREATE TABLE IF NOT EXISTS outbox(id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT, phone TEXT, text TEXT, date TEXT)');
+
+Future<void> queueOutbox(Map<String, Object?> a, String text) async {
+  await _ensureOutbox();
+  await db.insert('outbox', {
+    'name': a['name'],
+    'phone': a['phone'],
+    'text': text,
+    'date': nowIso(),
+  });
+  outboxTick.value++;
+}
+
+Future<List<Map<String, Object?>>> outboxItems() async {
+  await _ensureOutbox();
+  return db.query('outbox', orderBy: 'id');
+}
+
 // ---------- فتح التطبيقات ----------
 
 Future<bool> sendMsg(String app, String phone, String text) async {
   final e = Uri.encodeComponent(text);
-  final url = app == 'wa'
-      ? 'https://wa.me/${digits(phone)}?text=$e'
-      : 'sms:${phone.trim()}?body=$e';
-  try {
-    return await launchUrl(Uri.parse(url), mode: LaunchMode.externalApplication);
-  } catch (_) {
-    return false;
+  final urls = app == 'wa'
+      ? [
+          'whatsapp://send?phone=${digits(phone)}&text=$e',
+          'https://wa.me/${digits(phone)}?text=$e',
+        ]
+      : ['sms:${phone.trim()}?body=$e'];
+  for (final u in urls) {
+    try {
+      if (await launchUrl(Uri.parse(u), mode: LaunchMode.externalApplication)) return true;
+    } catch (_) {}
   }
+  return false;
 }
 
 Future<void> callPhone(String phone) async {
@@ -180,7 +218,7 @@ class _ResumeObserver with WidgetsBindingObserver {
   }
 }
 
-// ينتظر رجوع المستخدم للتطبيق (بعد إرسال القناة الأولى)
+// ينتظر رجوع المستخدم للتطبيق (بعد فتح تطبيق آخر)
 Future<void> _waitResume() {
   final c = Completer<void>();
   late _ResumeObserver o;
@@ -211,9 +249,33 @@ Future<void> sendVia(BuildContext context, Map<String, Object?> a, String text) 
       if (context.mounted) snack(context, 'لا يوجد رقم تلفون، تم نسخ النص');
       return;
     }
-    final ok = await sendMsg(c, phone, text);
-    if (!ok && context.mounted) {
-      snack(context, c == 'wa' ? 'تعذر فتح واتساب' : 'تعذر فتح تطبيق الرسائل');
+    if (c == 'wa') {
+      final online = await hasNet();
+      final ok = await sendMsg('wa', phone, text);
+      if (!ok) {
+        await queueOutbox(a, text);
+        if (context.mounted) {
+          snack(context, 'تعذر فتح واتساب، حُفظ الإشعار في قائمة الإشعارات المنتظرة');
+        }
+      } else if (!online) {
+        await _waitResume();
+        if (!context.mounted) return;
+        final shown = await confirm(
+            context,
+            'لا يوجد إنترنت',
+            'هل ظهرت رسالتك داخل محادثة العميل في واتساب؟\n'
+                'إذا ظهرت فسيرسلها واتساب تلقائياً عند عودة الإنترنت.\n'
+                'إذا لم تظهر سأحفظها لك وأذكّرك بإرسالها لاحقاً.');
+        if (!shown) {
+          await queueOutbox(a, text);
+          if (context.mounted) {
+            snack(context, 'تم حفظ الإشعار، ستجده في الإشعارات المنتظرة');
+          }
+        }
+      }
+    } else {
+      final ok = await sendMsg('sms', phone, text);
+      if (!ok && context.mounted) snack(context, 'تعذر فتح تطبيق الرسائل');
     }
   }
 }
@@ -275,6 +337,184 @@ Future<void> afterSave(
   v['balance'] = cur != null ? balIn(bal, cur) : balAll(bal);
   if (!context.mounted) return;
   await sendNotice(context, a, k, v);
+}
+
+// ---------- الإشعارات المنتظرة ----------
+
+class OutboxBanner extends StatefulWidget {
+  const OutboxBanner({super.key});
+  @override
+  State<OutboxBanner> createState() => _OutboxBannerState();
+}
+
+class _OutboxBannerState extends State<OutboxBanner> with WidgetsBindingObserver {
+  int n = 0;
+  bool online = false;
+  Timer? timer;
+
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addObserver(this);
+    outboxTick.addListener(load);
+    timer = Timer.periodic(const Duration(seconds: 8), (_) => load());
+    load();
+  }
+
+  @override
+  void dispose() {
+    timer?.cancel();
+    outboxTick.removeListener(load);
+    WidgetsBinding.instance.removeObserver(this);
+    super.dispose();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) load();
+  }
+
+  Future<void> load() async {
+    final items = await outboxItems();
+    final net = items.isEmpty ? false : await hasNet();
+    if (!mounted) return;
+    setState(() {
+      n = items.length;
+      online = net;
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    if (n == 0) return const SizedBox.shrink();
+    final c = online ? Colors.green.shade700 : orange;
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 14),
+      child: InkWell(
+        borderRadius: BorderRadius.circular(18),
+        onTap: () async {
+          await Navigator.push(
+              context, MaterialPageRoute(builder: (_) => const OutboxPage()));
+          load();
+        },
+        child: Container(
+          padding: const EdgeInsets.all(14),
+          decoration: BoxDecoration(
+              color: c.withValues(alpha: .13),
+              borderRadius: BorderRadius.circular(18),
+              border: Border.all(color: c)),
+          child: Row(children: [
+            Icon(online ? Icons.wifi_rounded : Icons.wifi_off_rounded, color: c),
+            const SizedBox(width: 10),
+            Expanded(
+                child: Text(
+                    online
+                        ? 'الإنترنت رجع، لديك $n إشعار واتساب جاهز للإرسال'
+                        : '$n إشعار واتساب بانتظار الإنترنت',
+                    style: const TextStyle(fontWeight: FontWeight.w800))),
+            const Icon(Icons.chevron_left_rounded),
+          ]),
+        ),
+      ),
+    );
+  }
+}
+
+class OutboxPage extends StatefulWidget {
+  const OutboxPage({super.key});
+  @override
+  State<OutboxPage> createState() => _OutboxPageState();
+}
+
+class _OutboxPageState extends State<OutboxPage> {
+  List<Map<String, Object?>> rows = [];
+  bool online = false;
+
+  @override
+  void initState() {
+    super.initState();
+    load();
+  }
+
+  Future<void> load() async {
+    final r = await outboxItems();
+    final n = await hasNet();
+    if (!mounted) return;
+    setState(() {
+      rows = r;
+      online = n;
+    });
+  }
+
+  Future<void> send(Map<String, Object?> r) async {
+    final ok = await sendMsg('wa', (r['phone'] ?? '') as String, (r['text'] ?? '') as String);
+    if (!ok) {
+      if (mounted) snack(context, 'تعذر فتح واتساب');
+      return;
+    }
+    await _waitResume();
+    if (!mounted) return;
+    if (await confirm(context, 'تم الإرسال؟',
+        'هل أرسلت الرسالة في واتساب؟ سيتم حذفها من هذه القائمة.')) {
+      await db.delete('outbox', where: 'id=?', whereArgs: [r['id']]);
+      outboxTick.value++;
+    }
+    load();
+  }
+
+  Future<void> del(Map<String, Object?> r) async {
+    if (!await confirm(context, 'حذف الإشعار', 'هل تريد حذف هذا الإشعار دون إرساله؟')) return;
+    await db.delete('outbox', where: 'id=?', whereArgs: [r['id']]);
+    outboxTick.value++;
+    load();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final c = online ? Colors.green.shade700 : orange;
+    return Scaffold(
+      appBar: bar('إشعارات واتساب المنتظرة'),
+      body: ListView(padding: const EdgeInsets.only(bottom: 30), children: [
+        Container(
+          margin: const EdgeInsets.fromLTRB(14, 4, 14, 8),
+          padding: const EdgeInsets.all(12),
+          decoration: BoxDecoration(
+              color: c.withValues(alpha: .14), borderRadius: BorderRadius.circular(16)),
+          child: Row(children: [
+            Icon(online ? Icons.wifi_rounded : Icons.wifi_off_rounded, color: c),
+            const SizedBox(width: 10),
+            Expanded(
+                child: Text(
+                    online ? 'الإنترنت متصل، يمكنك إرسال الإشعارات الآن' : 'لا يوجد إنترنت حالياً',
+                    style: const TextStyle(fontWeight: FontWeight.w700))),
+            IconButton(icon: const Icon(Icons.refresh_rounded), onPressed: load),
+          ]),
+        ),
+        if (rows.isEmpty)
+          const Padding(
+              padding: EdgeInsets.all(24),
+              child: Center(child: Text('لا توجد إشعارات منتظرة'))),
+        for (final r in rows)
+          tile(
+            margin: const EdgeInsets.symmetric(horizontal: 14, vertical: 4),
+            child: ListTile(
+              isThreeLine: true,
+              title: Text('${r['name']}', style: const TextStyle(fontWeight: FontWeight.w800)),
+              subtitle: Text(
+                  '${dt12(DateTime.parse(r['date'] as String))}\n${r['text']}',
+                  maxLines: 4,
+                  overflow: TextOverflow.ellipsis),
+              trailing: Row(mainAxisSize: MainAxisSize.min, children: [
+                IconButton(
+                    icon: Icon(Icons.send_rounded, color: Colors.green.shade700),
+                    onPressed: () => send(r)),
+                IconButton(icon: const Icon(Icons.delete_rounded), onPressed: () => del(r)),
+              ]),
+            ),
+          ),
+      ]),
+    );
+  }
 }
 
 // ---------- شاشة قوالب الرسائل ----------
