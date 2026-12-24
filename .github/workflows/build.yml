@@ -44,6 +44,16 @@ jobs:
               }
           }
           EOF
+      - name: Allow internet access
+        run: |
+          python3 - <<'PY'
+          p = 'android/app/src/main/AndroidManifest.xml'
+          s = open(p, encoding='utf-8').read()
+          perm = '<uses-permission android:name="android.permission.INTERNET"/>'
+          if perm not in s:
+              s = s.replace('<application', perm + '<application', 1)
+          open(p, 'w', encoding='utf-8').write(s)
+          PY
 
       - name: Add native WhatsApp helper
         run: |
