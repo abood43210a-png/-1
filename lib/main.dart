@@ -370,6 +370,7 @@ class _HomeState extends State<Home> {
             icon: const Icon(Icons.add_rounded),
             label: const Text('سند جديد')),
         body: ListView(padding: const EdgeInsets.fromLTRB(16, 4, 16, 100), children: [
+                    const OutboxBanner(),
           Container(
             padding: const EdgeInsets.all(20),
             decoration: BoxDecoration(
