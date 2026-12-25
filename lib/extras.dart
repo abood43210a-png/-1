@@ -1,4 +1,8 @@
+import 'dart:io';
 import 'package:flutter/material.dart';
+import 'package:image_picker/image_picker.dart';
+import 'package:path/path.dart' as pth;
+import 'package:share_plus/share_plus.dart';
 import 'package:sqflite/sqflite.dart';
 import 'main.dart';
 import 'messaging.dart';
@@ -13,6 +17,8 @@ Future<void> ensureTables() async {
       'CREATE TABLE IF NOT EXISTS invoice_items(id INTEGER PRIMARY KEY AUTOINCREMENT, invoice_id INTEGER, name TEXT, qty REAL, price REAL)');
   await db.execute(
       'CREATE TABLE IF NOT EXISTS income(id INTEGER PRIMARY KEY AUTOINCREMENT, date TEXT, amount REAL, currency_id INTEGER, note TEXT)');
+  await db.execute(
+      'CREATE TABLE IF NOT EXISTS invoice_photos(id INTEGER PRIMARY KEY AUTOINCREMENT, invoice_id INTEGER, path TEXT)');
   _ready = true;
 }
 
@@ -39,6 +45,140 @@ Future<int> _post(Transaction tr, String kind, String note, List<Ln> ls) async {
   return id;
 }
 
+// ---------------- الصور ----------------
+
+Future<Directory> _photoDir() async {
+  final d = Directory(pth.join(await getDatabasesPath(), 'photos'));
+  if (!await d.exists()) await d.create(recursive: true);
+  return d;
+}
+
+// يلتقط صورة (كاميرا / معرض) وينسخها لمجلد التطبيق الدائم، ويرجّع مسارها
+Future<String?> pickPhoto(BuildContext context, ImageSource src) async {
+  try {
+    final x = await ImagePicker().pickImage(source: src, maxWidth: 1600, imageQuality: 80);
+    if (x == null) return null;
+    final dir = await _photoDir();
+    final dest = pth.join(dir.path, 'pur_${DateTime.now().microsecondsSinceEpoch}.jpg');
+    await File(x.path).copy(dest);
+    return dest;
+  } catch (_) {
+    if (context.mounted) snack(context, 'تعذر التقاط الصورة، تأكد من صلاحية الكاميرا');
+    return null;
+  }
+}
+
+Future<ImageSource?> askSource(BuildContext c) => showModalBottomSheet<ImageSource>(
+    context: c,
+    builder: (d) => SafeArea(
+          child: Column(mainAxisSize: MainAxisSize.min, children: [
+            ListTile(
+                leading: const Icon(Icons.photo_camera_rounded),
+                title: const Text('التقاط صورة بالكاميرا'),
+                onTap: () => Navigator.pop(d, ImageSource.camera)),
+            ListTile(
+                leading: const Icon(Icons.photo_library_rounded),
+                title: const Text('اختيار من المعرض'),
+                onTap: () => Navigator.pop(d, ImageSource.gallery)),
+          ]),
+        ));
+
+Future<List<String>> invoicePhotos(int id) async {
+  await ensureTables();
+  final r = await db.query('invoice_photos',
+      where: 'invoice_id=?', whereArgs: [id], orderBy: 'id');
+  return r.map((x) => x['path'] as String).toList();
+}
+
+void _rm(String path) {
+  try {
+    File(path).deleteSync();
+  } catch (_) {}
+}
+
+Widget photoThumb(BuildContext c, List<String> all, int i, {VoidCallback? onRemove}) {
+  final f = File(all[i]);
+  return Stack(children: [
+    InkWell(
+      onTap: () => Navigator.push(c, MaterialPageRoute(builder: (_) => PhotoViewer(all, i))),
+      child: ClipRRect(
+        borderRadius: BorderRadius.circular(12),
+        child: f.existsSync()
+            ? Image.file(f, width: 84, height: 84, fit: BoxFit.cover, cacheWidth: 300)
+            : Container(
+                width: 84,
+                height: 84,
+                color: Colors.black12,
+                child: const Icon(Icons.broken_image_rounded)),
+      ),
+    ),
+    if (onRemove != null)
+      Positioned(
+        top: 2,
+        left: 2,
+        child: InkWell(
+          onTap: onRemove,
+          child: const CircleAvatar(
+              radius: 11,
+              backgroundColor: Colors.black54,
+              child: Icon(Icons.close, size: 14, color: Colors.white)),
+        ),
+      ),
+  ]);
+}
+
+class PhotoViewer extends StatefulWidget {
+  final List<String> paths;
+  final int index;
+  const PhotoViewer(this.paths, this.index, {super.key});
+  @override
+  State<PhotoViewer> createState() => _PhotoViewerState();
+}
+
+class _PhotoViewerState extends State<PhotoViewer> {
+  late final PageController pc = PageController(initialPage: widget.index);
+  late int pos = widget.index;
+
+  @override
+  void dispose() {
+    pc.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) => Scaffold(
+        backgroundColor: Colors.black,
+        appBar: AppBar(
+          backgroundColor: Colors.black,
+          foregroundColor: Colors.white,
+          title: Text('${pos + 1} / ${widget.paths.length}'),
+          actions: [
+            IconButton(
+                icon: const Icon(Icons.share_rounded),
+                onPressed: () async {
+                  final f = File(widget.paths[pos]);
+                  if (!f.existsSync()) return;
+                  await Share.shareXFiles([XFile(f.path, mimeType: 'image/jpeg')]);
+                }),
+          ],
+        ),
+        body: PageView.builder(
+          controller: pc,
+          itemCount: widget.paths.length,
+          onPageChanged: (v) => setState(() => pos = v),
+          itemBuilder: (c, k) {
+            final f = File(widget.paths[k]);
+            if (!f.existsSync()) {
+              return const Center(
+                  child: Text('الصورة غير موجودة على هذا الجهاز',
+                      style: TextStyle(color: Colors.white)));
+            }
+            return InteractiveViewer(child: Center(child: Image.file(f)));
+          },
+        ),
+      );
+}
+
 // ---------------- الفاتورة ----------------
 
 class _Row {
@@ -61,6 +201,8 @@ class _InvoicePageState extends State<InvoicePage> {
   int cur = defCur;
   bool sale = true;
   final rows = <_Row>[_Row()];
+  final photos = <String>[];
+  bool _saved = false;
   final disc = TextEditingController(),
       paid = TextEditingController(),
       rateC = TextEditingController(),
@@ -70,6 +212,16 @@ class _InvoicePageState extends State<InvoicePage> {
   void initState() {
     super.initState();
     init();
+  }
+
+  @override
+  void dispose() {
+    if (!_saved) {
+      for (final f in photos) {
+        _rm(f);
+      }
+    }
+    super.dispose();
   }
 
   Future<void> init() async {
@@ -94,6 +246,17 @@ class _InvoicePageState extends State<InvoicePage> {
         if (boxes.any((b) => b['id'] == bid)) box = bid;
       }
     }
+  }
+
+  Future<void> addPhoto(ImageSource s) async {
+    final path = await pickPhoto(context, s);
+    if (path != null && mounted) setState(() => photos.add(path));
+  }
+
+  void removePhoto(int k) {
+    final f = photos.removeAt(k);
+    _rm(f);
+    setState(() {});
   }
 
   double get gross => rows.fold<double>(0, (s, r) => s + r.total);
@@ -161,8 +324,15 @@ class _InvoicePageState extends State<InvoicePage> {
           'price': double.tryParse(r.p.text) ?? 0,
         });
       }
+      if (!sale) {
+        for (final ph in photos) {
+          await tr.insert('invoice_photos', {'invoice_id': id, 'path': ph});
+        }
+      }
       return id;
     });
+    // الصور تبقى فقط لفاتورة الشراء، وفي البيع تُحذف عند إغلاق الشاشة
+    _saved = !sale;
     if (!mounted) return;
     snack(context, 'تم حفظ الفاتورة رقم $invId');
     final lines = items
@@ -278,6 +448,32 @@ class _InvoicePageState extends State<InvoicePage> {
           onChanged: (v) => setState(() => box = v),
         ),
         TextField(controller: note, decoration: const InputDecoration(labelText: 'بيان')),
+        if (!sale) ...[
+          const SizedBox(height: 14),
+          const Text('صور المشتريات', style: TextStyle(fontWeight: FontWeight.bold)),
+          const SizedBox(height: 6),
+          Row(children: [
+            Expanded(
+                child: OutlinedButton.icon(
+                    onPressed: () => addPhoto(ImageSource.camera),
+                    icon: const Icon(Icons.photo_camera_rounded),
+                    label: const Text('التقاط صورة'))),
+            const SizedBox(width: 8),
+            Expanded(
+                child: OutlinedButton.icon(
+                    onPressed: () => addPhoto(ImageSource.gallery),
+                    icon: const Icon(Icons.photo_library_rounded),
+                    label: const Text('من المعرض'))),
+          ]),
+          if (photos.isNotEmpty)
+            Padding(
+              padding: const EdgeInsets.only(top: 8),
+              child: Wrap(spacing: 8, runSpacing: 8, children: [
+                for (var k = 0; k < photos.length; k++)
+                  photoThumb(context, photos, k, onRemove: () => removePhoto(k)),
+              ]),
+            ),
+        ],
         const SizedBox(height: 12),
         Text(
             'الإجمالي: ${net.toStringAsFixed(2)} ${sym(cur)}\nالمتبقي: ${(net - pd).toStringAsFixed(2)} ${sym(cur)}',
@@ -317,6 +513,7 @@ class _InvoicesPageState extends State<InvoicesPage> {
 
   Future<void> show(Map<String, Object?> r) async {
     final its = await db.query('invoice_items', where: 'invoice_id=?', whereArgs: [r['id']]);
+    final photos = await invoicePhotos(r['id'] as int);
     if (!mounted) return;
     final cur = r['currency_id'] as int;
     final total = (r['total'] as num).toDouble();
@@ -339,16 +536,37 @@ class _InvoicesPageState extends State<InvoicesPage> {
                       Text('الإجمالي: ${total.toStringAsFixed(2)} ${sym(cur)}'),
                       Text('المدفوع: ${pd.toStringAsFixed(2)} ${sym(cur)}'),
                       Text('المتبقي: ${(total - pd).toStringAsFixed(2)} ${sym(cur)}'),
+                      if (photos.isNotEmpty) ...[
+                        const Divider(),
+                        Wrap(spacing: 6, runSpacing: 6, children: [
+                          for (var k = 0; k < photos.length; k++) photoThumb(d, photos, k),
+                        ]),
+                      ],
                     ]),
               ),
               actions: [
+                TextButton(
+                    onPressed: () => Navigator.pop(d, 'photo'),
+                    child: const Text('إضافة صورة')),
                 TextButton(onPressed: () => Navigator.pop(d, 'del'), child: const Text('حذف')),
                 TextButton(onPressed: () => Navigator.pop(d), child: const Text('إغلاق')),
               ],
             ));
+    if (act == 'photo') {
+      if (!mounted) return;
+      final src = await askSource(context);
+      if (src != null && mounted) {
+        final path = await pickPhoto(context, src);
+        if (path != null) {
+          await db.insert('invoice_photos', {'invoice_id': r['id'], 'path': path});
+        }
+      }
+      if (mounted) await show(r);
+      return;
+    }
     if (act == 'del') {
       if (!mounted) return;
-      if (!await confirm(context, 'حذف الفاتورة', 'ستُحذف الفاتورة وقيودها. هل أنت متأكد؟')) {
+      if (!await confirm(context, 'حذف الفاتورة', 'ستُحذف الفاتورة وقيودها وصورها. هل أنت متأكد؟')) {
         return;
       }
       await db.transaction((tr) async {
@@ -360,8 +578,12 @@ class _InvoicesPageState extends State<InvoicesPage> {
           }
         }
         await tr.delete('invoice_items', where: 'invoice_id=?', whereArgs: [r['id']]);
+        await tr.delete('invoice_photos', where: 'invoice_id=?', whereArgs: [r['id']]);
         await tr.delete('invoices', where: 'id=?', whereArgs: [r['id']]);
       });
+      for (final f in photos) {
+        _rm(f);
+      }
       load();
     }
   }
