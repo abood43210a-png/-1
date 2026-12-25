@@ -1064,6 +1064,71 @@ class _StatementPageState extends State<StatementPage> {
     return b.toString();
   }
 
+  // إرسال عملية واحدة فقط للعميل (سند أو فاتورة)
+  Future<void> sendTx(Map<String, Object?> r) async {
+    final a = acc;
+    if (a == null) return;
+    if (((a['phone'] ?? '') as String).trim().isEmpty) {
+      snack(context, 'لا يوجد رقم تلفون لهذا الحساب');
+      return;
+    }
+    await ensureTables();
+    final amt = (r['amount'] as num).toDouble();
+    final docId = r['doc_id'] as int;
+    // الرصيد بعد هذه العملية
+    var run = 0.0;
+    for (final x in all) {
+      run += (x['amount'] as num).toDouble();
+      if (x['id'] == r['id']) break;
+    }
+    final base = <String, String>{
+      'app': await appName(),
+      'name': widget.name,
+      'date': dt12(DateTime.parse(r['date'] as String)),
+      'balance': balIn({cur: run}, cur),
+    };
+    String kind;
+    Map<String, String> v;
+    final inv = await db.query('invoices', where: 'doc_id=?', whereArgs: [docId]);
+    if (inv.isNotEmpty) {
+      final i = inv.first;
+      final its =
+          await db.query('invoice_items', where: 'invoice_id=?', whereArgs: [i['id']]);
+      final total = (i['total'] as num).toDouble();
+      final pd = (i['paid'] as num).toDouble();
+      final dsc = (i['discount'] as num).toDouble();
+      kind = 'invoice';
+      v = {
+        ...base,
+        'kind': i['kind'] == 'sale' ? 'فاتورة بيع' : 'فاتورة شراء',
+        'no': '${i['id']}',
+        'items': its.map((x) {
+          final nm = '${x['name'] ?? ''}'.trim();
+          final q = (x['qty'] as num).toDouble();
+          final pr = (x['price'] as num).toDouble();
+          return '• ${nm.isEmpty ? 'صنف' : nm}  ${nf(q)} × ${nf(pr)} = ${nf(q * pr)}';
+        }).join('\n'),
+        'discount': dsc > 0 ? 'الخصم: ${pm(money(dsc, cur))}' : '',
+        'paid': pd > 0 ? 'الواصل: ${pm(money(pd, cur))}' : '',
+        'amount': pm(money(total, cur)),
+        'rest': pm(money(total - pd, cur)),
+      };
+    } else {
+      final owe = amt > 0;
+      kind = owe ? 'voucher_dr' : 'voucher_cr';
+      v = {
+        ...base,
+        'amount': pm(money(amt.abs(), cur)),
+        'note': '${r['note'] ?? ''}',
+        'no': '$docId',
+        'close': await closeFor(owe),
+      };
+    }
+    final text = fill(await getTpl(kind), v);
+    if (!mounted) return;
+    await sendVia(context, a, text);
+  }
+
   Future<void> sendStatement({bool forcePdf = false}) async {
     final a = acc;
     if (a == null) return;
@@ -1143,8 +1208,13 @@ class _StatementPageState extends State<StatementPage> {
             [d10(r['date'] as String), if (txt.isNotEmpty) txt, 'الرصيد ${nf(b)} ${sym(cur)}']
                 .join('\n')),
         trailing: PopupMenuButton<String>(
-          onSelected: (v) => v == 'e' ? edit(r) : del(r),
+          onSelected: (v) {
+            if (v == 's') sendTx(r);
+            if (v == 'e') edit(r);
+            if (v == 'd') del(r);
+          },
           itemBuilder: (_) => const [
+            PopupMenuItem(value: 's', child: Text('إرسال العملية')),
             PopupMenuItem(value: 'e', child: Text('تعديل')),
             PopupMenuItem(value: 'd', child: Text('حذف')),
           ],
