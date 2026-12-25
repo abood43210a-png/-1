@@ -17,6 +17,7 @@ const _tables = [
   'invoices',
   'invoice_items',
   'income',
+  'invoice_photos',
 ];
 
 String _stamp() {
