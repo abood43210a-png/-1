@@ -2,11 +2,11 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:path/path.dart' as p;
 import 'package:sqflite/sqflite.dart';
+import 'backup.dart';
 import 'extras.dart';
+import 'income.dart';
 import 'messaging.dart';
 import 'settings.dart';
-import 'backup.dart';
-import 'income.dart';
 import 'statement_pdf.dart';
 
 late Database db;
@@ -263,7 +263,7 @@ class App extends StatelessWidget {
           theme: buildTheme(Brightness.light),
           darkTheme: buildTheme(Brightness.dark),
           builder: (c, w) => Directionality(textDirection: TextDirection.rtl, child: w!),
-              home: const ExitGuard(child: Home()),
+          home: const ExitGuard(child: Home()),
         ),
       );
 }
@@ -370,7 +370,7 @@ class _HomeState extends State<Home> {
             icon: const Icon(Icons.add_rounded),
             label: const Text('سند جديد')),
         body: ListView(padding: const EdgeInsets.fromLTRB(16, 4, 16, 100), children: [
-                    const OutboxBanner(),
+          const OutboxBanner(),
           Container(
             padding: const EdgeInsets.all(20),
             decoration: BoxDecoration(
@@ -1096,7 +1096,7 @@ class _StatementPageState extends State<StatementPage> {
           await db.query('invoice_items', where: 'invoice_id=?', whereArgs: [i['id']]);
       final total = (i['total'] as num).toDouble();
       final pd = (i['paid'] as num).toDouble();
-      final dsc = (i['discount'] as num).toDouble();
+      final dsc = ((i['discount'] ?? 0) as num).toDouble();
       kind = 'invoice';
       v = {
         ...base,
@@ -1116,12 +1116,13 @@ class _StatementPageState extends State<StatementPage> {
     } else {
       final owe = amt > 0;
       kind = owe ? 'voucher_dr' : 'voucher_cr';
+      final close = await closeFor(owe);
       v = {
         ...base,
         'amount': pm(money(amt.abs(), cur)),
         'note': '${r['note'] ?? ''}',
         'no': '$docId',
-        'close': await closeFor(owe),
+        'close': close,
       };
     }
     final text = fill(await getTpl(kind), v);
@@ -1209,14 +1210,14 @@ class _StatementPageState extends State<StatementPage> {
                 .join('\n')),
         trailing: PopupMenuButton<String>(
           onSelected: (v) {
-            if (v == 's') sendTx(r);
             if (v == 'e') edit(r);
             if (v == 'd') del(r);
+            if (v == 's') sendTx(r);
           },
-          itemBuilder: (_) => const [
-            PopupMenuItem(value: 's', child: Text('إرسال العملية')),
-            PopupMenuItem(value: 'e', child: Text('تعديل')),
-            PopupMenuItem(value: 'd', child: Text('حذف')),
+          itemBuilder: (_) => [
+            if (!isBox) const PopupMenuItem(value: 's', child: Text('إرسال')),
+            const PopupMenuItem(value: 'e', child: Text('تعديل')),
+            const PopupMenuItem(value: 'd', child: Text('حذف')),
           ],
         ),
       ),
