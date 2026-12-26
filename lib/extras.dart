@@ -1,6 +1,6 @@
 import 'dart:io';
+import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
-import 'package:image_picker/image_picker.dart';
 import 'package:path/path.dart' as pth;
 import 'package:share_plus/share_plus.dart';
 import 'package:sqflite/sqflite.dart';
@@ -53,35 +53,24 @@ Future<Directory> _photoDir() async {
   return d;
 }
 
-// يلتقط صورة (كاميرا / معرض) وينسخها لمجلد التطبيق الدائم، ويرجّع مسارها
-Future<String?> pickPhoto(BuildContext context, ImageSource src) async {
+// يختار صورة من المعرض أو الملفات وينسخها لمجلد التطبيق الدائم، ويرجّع مسارها
+Future<String?> pickPhoto(BuildContext context) async {
   try {
-    final x = await ImagePicker().pickImage(source: src, maxWidth: 1600, imageQuality: 80);
-    if (x == null) return null;
+    final res = await FilePicker.platform.pickFiles(type: FileType.image);
+    if (res == null || res.files.isEmpty) return null;
+    final src = res.files.first.path;
+    if (src == null) return null;
     final dir = await _photoDir();
-    final dest = pth.join(dir.path, 'pur_${DateTime.now().microsecondsSinceEpoch}.jpg');
-    await File(x.path).copy(dest);
+    var ext = pth.extension(src).toLowerCase();
+    if (ext.isEmpty || ext.length > 5) ext = '.jpg';
+    final dest = pth.join(dir.path, 'pur_${DateTime.now().microsecondsSinceEpoch}$ext');
+    await File(src).copy(dest);
     return dest;
   } catch (_) {
-    if (context.mounted) snack(context, 'تعذر التقاط الصورة، تأكد من صلاحية الكاميرا');
+    if (context.mounted) snack(context, 'تعذر اختيار الصورة');
     return null;
   }
 }
-
-Future<ImageSource?> askSource(BuildContext c) => showModalBottomSheet<ImageSource>(
-    context: c,
-    builder: (d) => SafeArea(
-          child: Column(mainAxisSize: MainAxisSize.min, children: [
-            ListTile(
-                leading: const Icon(Icons.photo_camera_rounded),
-                title: const Text('التقاط صورة بالكاميرا'),
-                onTap: () => Navigator.pop(d, ImageSource.camera)),
-            ListTile(
-                leading: const Icon(Icons.photo_library_rounded),
-                title: const Text('اختيار من المعرض'),
-                onTap: () => Navigator.pop(d, ImageSource.gallery)),
-          ]),
-        ));
 
 Future<List<String>> invoicePhotos(int id) async {
   await ensureTables();
@@ -158,7 +147,7 @@ class _PhotoViewerState extends State<PhotoViewer> {
                 onPressed: () async {
                   final f = File(widget.paths[pos]);
                   if (!f.existsSync()) return;
-                  await Share.shareXFiles([XFile(f.path, mimeType: 'image/jpeg')]);
+                  await Share.shareXFiles([XFile(f.path)]);
                 }),
           ],
         ),
@@ -202,7 +191,7 @@ class _InvoicePageState extends State<InvoicePage> {
   bool sale = true;
   final rows = <_Row>[_Row()];
   final photos = <String>[];
-  bool _saved = false;
+  bool _keepPhotos = false;
   final disc = TextEditingController(),
       paid = TextEditingController(),
       rateC = TextEditingController(),
@@ -216,7 +205,8 @@ class _InvoicePageState extends State<InvoicePage> {
 
   @override
   void dispose() {
-    if (!_saved) {
+    // الصور غير المحفوظة مع فاتورة تُحذف عند إغلاق الشاشة
+    if (!_keepPhotos) {
       for (final f in photos) {
         _rm(f);
       }
@@ -248,8 +238,8 @@ class _InvoicePageState extends State<InvoicePage> {
     }
   }
 
-  Future<void> addPhoto(ImageSource s) async {
-    final path = await pickPhoto(context, s);
+  Future<void> addPhoto() async {
+    final path = await pickPhoto(context);
     if (path != null && mounted) setState(() => photos.add(path));
   }
 
@@ -331,8 +321,7 @@ class _InvoicePageState extends State<InvoicePage> {
       }
       return id;
     });
-    // الصور تبقى فقط لفاتورة الشراء، وفي البيع تُحذف عند إغلاق الشاشة
-    _saved = !sale;
+    _keepPhotos = !sale;
     if (!mounted) return;
     snack(context, 'تم حفظ الفاتورة رقم $invId');
     final lines = items
@@ -452,19 +441,14 @@ class _InvoicePageState extends State<InvoicePage> {
           const SizedBox(height: 14),
           const Text('صور المشتريات', style: TextStyle(fontWeight: FontWeight.bold)),
           const SizedBox(height: 6),
-          Row(children: [
-            Expanded(
-                child: OutlinedButton.icon(
-                    onPressed: () => addPhoto(ImageSource.camera),
-                    icon: const Icon(Icons.photo_camera_rounded),
-                    label: const Text('التقاط صورة'))),
-            const SizedBox(width: 8),
-            Expanded(
-                child: OutlinedButton.icon(
-                    onPressed: () => addPhoto(ImageSource.gallery),
-                    icon: const Icon(Icons.photo_library_rounded),
-                    label: const Text('من المعرض'))),
-          ]),
+          OutlinedButton.icon(
+              onPressed: addPhoto,
+              icon: const Icon(Icons.add_photo_alternate_rounded),
+              label: const Text('إضافة صورة (معرض / ملفات)')),
+          const Padding(
+              padding: EdgeInsets.only(top: 4),
+              child: Text('للتصوير: التقط الصورة بكاميرا الجوال ثم اخترها من هنا',
+                  style: TextStyle(fontSize: 12, color: Colors.black54))),
           if (photos.isNotEmpty)
             Padding(
               padding: const EdgeInsets.only(top: 8),
@@ -554,12 +538,9 @@ class _InvoicesPageState extends State<InvoicesPage> {
             ));
     if (act == 'photo') {
       if (!mounted) return;
-      final src = await askSource(context);
-      if (src != null && mounted) {
-        final path = await pickPhoto(context, src);
-        if (path != null) {
-          await db.insert('invoice_photos', {'invoice_id': r['id'], 'path': path});
-        }
+      final path = await pickPhoto(context);
+      if (path != null) {
+        await db.insert('invoice_photos', {'invoice_id': r['id'], 'path': path});
       }
       if (mounted) await show(r);
       return;
